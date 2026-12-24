@@ -1,12 +1,19 @@
+from decimal import Decimal, InvalidOperation
+from django.utils.text import slugify
 from rest_framework import serializers
 from .models import Category, Product, ProductImage, ProductSize, Cart, CartItem, Wishlist
 
 
 # --- Category ---
 class CategorySerializer(serializers.ModelSerializer):
+    slug = serializers.SerializerMethodField(read_only=True)
+
     class Meta:
         model = Category
-        fields = '__all__'
+        fields = ['id', 'name', 'slug', 'image']
+
+    def get_slug(self, obj):
+        return slugify(obj.name)
 
 
 # --- Product Sizes ---
@@ -27,17 +34,28 @@ class ProductImageSerializer(serializers.ModelSerializer):
 class ProductSerializer(serializers.ModelSerializer):
     category_name = serializers.CharField(source='category.name', read_only=True)
     images = ProductImageSerializer(many=True, read_only=True)
-    sizes = ProductSizeSerializer(many=True)
+    sizes = ProductSizeSerializer(many=True, required=False)
 
     class Meta:
         model = Product
         fields = '__all__'
+        read_only_fields = ['id', 'created_at']
+
+    def validate_price(self, value):
+        try:
+            price_decimal = Decimal(str(value).strip())
+        except (InvalidOperation, ValueError, TypeError):
+            raise serializers.ValidationError("Price must be a valid number.")
+        if not price_decimal.is_finite() or price_decimal < 0:
+            raise serializers.ValidationError("Price must be a non-negative finite number.")
+        return str(value).strip()
+
     def create(self, validated_data):
-            sizes_data = validated_data.pop('sizes', [])
-            product = Product.objects.create(**validated_data)
-            for size in sizes_data:
-                ProductSize.objects.create(product=product, **size)
-            return product
+        sizes_data = validated_data.pop('sizes', [])
+        product = Product.objects.create(**validated_data)
+        for size in sizes_data:
+            ProductSize.objects.create(product=product, **size)
+        return product
 
 # --- Cart Item ---
 class CartItemSerializer(serializers.ModelSerializer):

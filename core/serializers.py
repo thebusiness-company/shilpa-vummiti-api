@@ -31,11 +31,26 @@ class UserSerializer(serializers.ModelSerializer):
     class Meta:
         model = CustomUser
         fields = [
-            'email', 'first_name', 'last_name', 'username', 'is_superuser',
+            'id', 'email', 'first_name', 'last_name', 'username',
+            'is_superuser', 'is_staff', 'is_active',
             'phone_number', 'city', 'gender', 'address', 'profile_picture',
-            'zip_code', 'dob','country','state'
+            'zip_code', 'dob', 'country', 'state', 'date_joined', 'last_login'
         ]
-        read_only_fields = ['date_joined', 'last_login']
+        read_only_fields = [
+            'id', 'is_superuser', 'is_staff', 'is_active',
+            'date_joined', 'last_login'
+        ]
+
+
+class AdminCustomerSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = CustomUser
+        fields = [
+            'id', 'email', 'username', 'first_name', 'last_name',
+            'phone_number', 'profile_picture', 'is_superuser',
+            'is_staff', 'is_active', 'date_joined', 'last_login'
+        ]
+        read_only_fields = fields
         
 class ChangePasswordSerializer(serializers.Serializer):
     old_password = serializers.CharField(required=True)
