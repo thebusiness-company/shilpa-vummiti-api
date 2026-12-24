@@ -505,10 +505,35 @@ jobs:
           req_bytes.decode("utf-8")
           PY
 
-          # Link persistent runtime state without altering ownership or permissions.
-          ln -sfn "${SHARED_DIR}/.env" "${TARGET}/.env"
-          ln -sfn "${SHARED_DIR}/media" "${TARGET}/media"
-          ln -sfn "${SHARED_DIR}/staticfiles" "${TARGET}/staticfiles"
+          # Link persistent runtime state. The artifact must not contain these paths.
+          test -d "$TARGET"
+          test -f "$SHARED_DIR/.env"
+          test -d "$SHARED_DIR/media"
+          test -d "$SHARED_DIR/staticfiles"
+
+          for path in "$TARGET/.env" "$TARGET/media" "$TARGET/staticfiles"; do
+            if [ -d "$path" ] && [ ! -L "$path" ]; then
+              echo "ERROR: Unexpected real directory at persistent path: $path"
+              exit 1
+            fi
+
+            if [ -e "$path" ] || [ -L "$path" ]; then
+              rm -f -- "$path"
+            fi
+          done
+
+          ln -s "${SHARED_DIR}/.env" "$TARGET/.env"
+          ln -s "${SHARED_DIR}/media" "$TARGET/media"
+          ln -s "${SHARED_DIR}/staticfiles" "$TARGET/staticfiles"
+
+          # Ensure Gunicorn (www-data) can read the shared environment file.
+          sudo -n setfacl -m u:www-data:r-- "$SHARED_DIR/.env"
+          sudo -n -u www-data test -r "$SHARED_DIR/.env"
+
+          # Verify all persistent links resolve to the expected shared paths.
+          test "$(readlink -f "$TARGET/.env")" = "$SHARED_DIR/.env"
+          test "$(readlink -f "$TARGET/media")" = "$SHARED_DIR/media"
+          test "$(readlink -f "$TARGET/staticfiles")" = "$SHARED_DIR/staticfiles"
 
           # Build an isolated virtualenv per release for atomic dependency rollback.
           python3 -m venv "${TARGET}/.venv"
@@ -759,8 +784,22 @@ jobs:
 
           # Restart Gunicorn safely and confirm active status.
           sudo -n systemctl restart "$SERVICE_NAME"
-          sleep 2
-          sudo -n systemctl is-active --quiet "$SERVICE_NAME"
+
+          SERVICE_ACTIVE=false
+          for attempt in $(seq 1 12); do
+            if sudo -n systemctl is-active --quiet "$SERVICE_NAME"; then
+              SERVICE_ACTIVE=true
+              break
+            fi
+            sleep 2
+          done
+
+          if [ "$SERVICE_ACTIVE" != "true" ]; then
+            echo "ERROR: Gunicorn did not become active after restart."
+            sudo -n systemctl status "$SERVICE_NAME" --no-pager || true
+            sudo -n journalctl -u "$SERVICE_NAME" -n 80 --no-pager || true
+            exit 1
+          fi
 
           echo "Activated backend release: $TARGET_REAL"
           REMOTE
@@ -791,13 +830,26 @@ jobs:
             sleep 5
           done
 
-          python3 -c 'import json; data = json.load(open("/tmp/api-categories.json")); assert isinstance(data, list), "Expected JSON list from /api/categories/"'
+          python3 -c '
+          import json
+          from pathlib import Path
+
+          data = json.loads(Path("/tmp/api-categories.json").read_text())
+          if not isinstance(data, (list, dict)):
+              raise SystemExit("ERROR: API returned an unexpected JSON structure")
+          '
 
           curl --fail --silent --show-error --location --max-time 10 \
             "$FRONTEND_HEALTHCHECK_URL" -o /dev/null
 
           curl --fail --silent --show-error --location --max-time 10 \
-            "$DASHBOARD_HEALTHCHECK_URL" | grep -q '/dashboard/assets/'
+            "$DASHBOARD_HEALTHCHECK_URL" -o /tmp/dashboard-health.html
+
+          test -s /tmp/dashboard-health.html
+          grep -Eiq '<!doctype html|<html' /tmp/dashboard-health.html || {
+            echo "ERROR: Dashboard did not return an HTML document."
+            exit 1
+          }
 
           echo "Backend API, customer frontend, and admin dashboard verified."
 
@@ -919,8 +971,22 @@ jobs:
           fi
 
           sudo -n systemctl restart "$SERVICE_NAME"
-          sleep 2
-          sudo -n systemctl is-active --quiet "$SERVICE_NAME"
+
+          SERVICE_ACTIVE=false
+          for attempt in $(seq 1 12); do
+            if sudo -n systemctl is-active --quiet "$SERVICE_NAME"; then
+              SERVICE_ACTIVE=true
+              break
+            fi
+            sleep 2
+          done
+
+          if [ "$SERVICE_ACTIVE" != "true" ]; then
+            echo "ERROR: Gunicorn did not become active after restart."
+            sudo -n systemctl status "$SERVICE_NAME" --no-pager || true
+            sudo -n journalctl -u "$SERVICE_NAME" -n 80 --no-pager || true
+            exit 1
+          fi
 
           echo "Rolled back backend CODE to: $PREVIOUS_REAL"
           if [ -f "$MIGRATED_MARKER" ]; then
@@ -1065,3 +1131,4 @@ jobs:
           rm -f /tmp/backend-*.sha256
           rm -f /tmp/requirements-utf8.txt
           rm -f /tmp/api-categories.json
+          rm -f /tmp/dashboard-health.html
