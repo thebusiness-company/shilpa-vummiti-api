@@ -343,10 +343,29 @@ jobs:
             echo "Complete the one-time safe symlink transition before running automated deploys."
             exit 1
           fi
+          if [ -L "$CURRENT_LINK" ]; then
+            CURRENT_TARGET="$(readlink -f "$CURRENT_LINK")"
+            case "$CURRENT_TARGET" in
+              "$RELEASES_DIR"/*) ;;
+              *)
+                echo "ERROR: Current symlink points outside release directory: $CURRENT_TARGET"
+                exit 1
+                ;;
+            esac
+            test -d "$CURRENT_TARGET" && test -f "$CURRENT_TARGET/manage.py" || {
+              echo "ERROR: Current symlink target is missing or invalid: $CURRENT_TARGET"
+              exit 1
+            }
+          fi
           command -v python3 >/dev/null
           command -v pg_isready >/dev/null
           command -v pg_dump >/dev/null
           command -v pg_restore >/dev/null
+          # Confirm passwordless sudo is available for root-owned parent symlink swaps.
+          sudo -n true || {
+            echo "ERROR: Passwordless sudo is required to update $CURRENT_LINK in its root-owned parent directory."
+            exit 1
+          }
           sudo -n systemctl status "$SERVICE_NAME" --no-pager >/dev/null || {
             echo "ERROR: Passwordless sudo is required for systemctl on $SERVICE_NAME."
             exit 1
@@ -386,6 +405,23 @@ jobs:
         run: |
           set -euo pipefail
 
+          # Validate user-controlled workflow_dispatch inputs strictly BEFORE opening SSH.
+          case "$APPROVE_MIGRATIONS" in
+            true|false) ;;
+            *)
+              echo "ERROR: Invalid approve_migrations input (must be exactly 'true' or 'false')."
+              exit 1
+              ;;
+          esac
+
+          case "$MIGRATION_CONFIRMATION" in
+            ""|"APPLY-PRODUCTION-MIGRATIONS") ;;
+            *)
+              echo "ERROR: Invalid migration_confirmation input (must be empty or exactly 'APPLY-PRODUCTION-MIGRATIONS')."
+              exit 1
+              ;;
+          esac
+
           ssh -i ~/.ssh/id_deploy \
             -o BatchMode=yes \
             -o StrictHostKeyChecking=yes \
@@ -403,6 +439,19 @@ jobs:
           CHECKSUM="/tmp/backend-${RELEASE_ID}.sha256"
           TARGET="${RELEASES_DIR}/${RELEASE_ID}"
           MIGRATED_MARKER="/tmp/shilpa-backend-migrated-${RELEASE_ID}"
+
+          if ! [[ "$RELEASE_ID" =~ ^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{7}$ ]]; then
+            echo "ERROR: Invalid RELEASE_ID format: $RELEASE_ID"
+            exit 1
+          fi
+
+          case "$TARGET" in
+            "$RELEASES_DIR"/*) ;;
+            *)
+              echo "ERROR: Target release path escapes release directory: $TARGET"
+              exit 1
+              ;;
+          esac
 
           cd /tmp
           sha256sum -c "$(basename "$CHECKSUM")"
@@ -468,6 +517,10 @@ jobs:
 
           # Ensure Gunicorn (www-data) can read code & execute venv binaries while preventing group/other writes.
           chmod -R go-w,a+rX "$TARGET"
+          test -x "${TARGET}/.venv/bin/gunicorn" || {
+            echo "ERROR: Gunicorn executable missing or not executable in ${TARGET}/.venv/bin/gunicorn"
+            exit 1
+          }
 
           cd "$TARGET"
           export DJANGO_SETTINGS_MODULE="shilpa_vummiti.settings.prod"
@@ -475,11 +528,42 @@ jobs:
           # Django system check against production settings (without printing secrets).
           "${TARGET}/.venv/bin/python" manage.py check
 
-          # Check for pending migrations (read-only).
-          if "${TARGET}/.venv/bin/python" manage.py migrate --check --noinput; then
-            echo "No pending database migrations."
-          else
-            echo "Pending database migrations detected:"
+          # Inspect migration state via Django MigrationExecutor so DB connectivity,
+          # configuration, and execution errors fail closed instead of looking like pending migrations.
+          set +e
+          "${TARGET}/.venv/bin/python" - <<'PY'
+          import os
+          import django
+          from django.db import connections
+          from django.db.migrations.executor import MigrationExecutor
+
+          os.environ.setdefault("DJANGO_SETTINGS_MODULE", "shilpa_vummiti.settings.prod")
+          django.setup()
+
+          connection = connections["default"]
+          connection.ensure_connection()
+
+          executor = MigrationExecutor(connection)
+          targets = executor.loader.graph.leaf_nodes()
+          plan = executor.migration_plan(targets)
+
+          if not plan:
+              print("No pending database migrations.")
+              raise SystemExit(0)
+
+          print(f"Confirmed {len(plan)} pending database migration(s):")
+          for migration, backwards in plan:
+              direction = "backward" if backwards else "forward"
+              print(f"  - {migration.app_label}.{migration.name} ({direction})")
+          raise SystemExit(10)
+          PY
+          MIGRATION_CHECK_RC=$?
+          set -e
+
+          if [ "$MIGRATION_CHECK_RC" -eq 0 ]; then
+            echo "Migration safety check passed with zero pending migrations."
+          elif [ "$MIGRATION_CHECK_RC" -eq 10 ]; then
+            echo "Pending database migrations plan:"
             "${TARGET}/.venv/bin/python" manage.py migrate --plan --noinput
 
             if [ "$APPROVE_MIGRATIONS" != "true" ] || [ "$MIGRATION_CONFIRMATION" != "APPLY-PRODUCTION-MIGRATIONS" ]; then
@@ -550,11 +634,29 @@ jobs:
 
             echo "Backup location: $BACKUP_FILE"
             echo "NOTE: A backup is NOT a substitute for backward-compatible expand-and-contract migrations."
+
+            # Record protected migration-attempt marker BEFORE executing migrate (mode 0600).
+            # Preserved on migration or deployment failure for manual recovery inspection.
+            (
+              umask 077
+              printf 'status=attempted\nrelease_id=%s\nbackup=%s\n' "$RELEASE_ID" "$BACKUP_FILE" > "$MIGRATED_MARKER"
+            )
+            chmod 600 "$MIGRATED_MARKER"
+
             echo "Applying approved production migrations..."
             "${TARGET}/.venv/bin/python" manage.py migrate --noinput
-            printf '%s' "migrated" > "$MIGRATED_MARKER"
+
+            # Update marker to completed only after migrate exits 0.
+            (
+              umask 077
+              printf 'status=completed\nrelease_id=%s\nbackup=%s\n' "$RELEASE_ID" "$BACKUP_FILE" > "$MIGRATED_MARKER"
+            )
             chmod 600 "$MIGRATED_MARKER"
             echo "Production migrations applied successfully."
+          else
+            echo "ERROR: Migration safety check failed due to a database connectivity, configuration, or execution error (exit code $MIGRATION_CHECK_RC)."
+            echo "Failing closed without requesting migration approval."
+            exit 1
           fi
 
           # Collect static files non-destructively (never uses --clear).
@@ -582,6 +684,7 @@ jobs:
              RELEASES_DIR='${RELEASES_DIR}' \
              CURRENT_LINK='${CURRENT_LINK}' \
              SERVICE_NAME='${SERVICE_NAME}' \
+             SHARED_DIR='${SHARED_DIR}' \
              bash -s" <<'REMOTE'
 
           set -euo pipefail
@@ -590,7 +693,36 @@ jobs:
           PREV_FILE="/tmp/shilpa-backend-prev-${RELEASE_ID}"
           TMP_LINK="${CURRENT_LINK}.tmp-${RELEASE_ID}"
 
-          test -d "$TARGET"
+          if ! [[ "$RELEASE_ID" =~ ^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{7}$ ]]; then
+            echo "ERROR: Invalid RELEASE_ID format: $RELEASE_ID"
+            exit 1
+          fi
+
+          case "$TARGET" in
+            "$RELEASES_DIR"/*) ;;
+            *)
+              echo "ERROR: Target release path escapes release directory: $TARGET"
+              exit 1
+              ;;
+          esac
+
+          if [ "$(dirname "$TMP_LINK")" != "$(dirname "$CURRENT_LINK")" ]; then
+            echo "ERROR: Temporary symlink must be in the same parent directory as active symlink."
+            exit 1
+          fi
+
+          TARGET_REAL="$(readlink -f "$TARGET")"
+          case "$TARGET_REAL" in
+            "$RELEASES_DIR"/*) ;;
+            *)
+              echo "ERROR: Resolved target escapes release directory: $TARGET_REAL"
+              exit 1
+              ;;
+          esac
+
+          test -d "$TARGET_REAL"
+          test -f "$TARGET_REAL/manage.py"
+          test -x "$TARGET_REAL/.venv/bin/gunicorn"
           test -L "$CURRENT_LINK"
 
           PREVIOUS="$(readlink -f "$CURRENT_LINK")"
@@ -607,17 +739,30 @@ jobs:
           printf '%s' "$PREVIOUS" > "$PREV_FILE"
           chmod 600 "$PREV_FILE"
 
-          # Atomic symlink activation.
-          rm -f "$TMP_LINK"
-          ln -s "$TARGET" "$TMP_LINK"
-          mv -Tf "$TMP_LINK" "$CURRENT_LINK"
+          # Atomic symlink activation (sudo required because /var/www/shilpavummiti is root-owned 0755).
+          trap 'sudo -n rm -f -- "$TMP_LINK" 2>/dev/null || true' EXIT
+          sudo -n rm -f -- "$TMP_LINK"
+          sudo -n ln -s "$TARGET_REAL" "$TMP_LINK"
+          sudo -n mv -Tf "$TMP_LINK" "$CURRENT_LINK"
+          trap - EXIT
+
+          # Verify active symlink after replacement.
+          test -L "$CURRENT_LINK" || {
+            echo "ERROR: Active path is not a symlink after activation: $CURRENT_LINK"
+            exit 1
+          }
+          ACTIVE_AFTER="$(readlink -f "$CURRENT_LINK")"
+          if [ "$ACTIVE_AFTER" != "$TARGET_REAL" ]; then
+            echo "ERROR: Active symlink points to $ACTIVE_AFTER instead of $TARGET_REAL"
+            exit 1
+          fi
 
           # Restart Gunicorn safely and confirm active status.
           sudo -n systemctl restart "$SERVICE_NAME"
           sleep 2
           sudo -n systemctl is-active --quiet "$SERVICE_NAME"
 
-          echo "Activated backend release: $TARGET"
+          echo "Activated backend release: $TARGET_REAL"
           REMOTE
 
       # --------------------------------------------------
@@ -661,7 +806,7 @@ jobs:
       #     (Never automatically rolls back or restores PostgreSQL)
       # --------------------------------------------------
       - name: Rollback code on deployment failure
-        if: failure() && steps.activate.outcome != 'skipped'
+        if: failure() && steps.ssh_config.outcome == 'success' && env.RELEASE_ID != ''
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_USER: ${{ secrets.EC2_USER }}
@@ -676,6 +821,7 @@ jobs:
              RELEASES_DIR='${RELEASES_DIR}' \
              CURRENT_LINK='${CURRENT_LINK}' \
              SERVICE_NAME='${SERVICE_NAME}' \
+             SHARED_DIR='${SHARED_DIR}' \
              bash -s" <<'REMOTE'
 
           set -euo pipefail
@@ -683,9 +829,31 @@ jobs:
           PREV_FILE="/tmp/shilpa-backend-prev-${RELEASE_ID}"
           MIGRATED_MARKER="/tmp/shilpa-backend-migrated-${RELEASE_ID}"
           FAILED_TARGET="${RELEASES_DIR}/${RELEASE_ID}"
+          ACTIVATE_TMP_LINK="${CURRENT_LINK}.tmp-${RELEASE_ID}"
+
+          if ! [[ "$RELEASE_ID" =~ ^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{7}$ ]]; then
+            echo "ERROR: Invalid RELEASE_ID format: $RELEASE_ID"
+            exit 1
+          fi
+
+          # Remove any stale temporary activation symlink left behind if activation aborted mid-step.
+          if [ -L "$ACTIVATE_TMP_LINK" ]; then
+            sudo -n rm -f -- "$ACTIVATE_TMP_LINK"
+          fi
 
           if [ ! -f "$PREV_FILE" ]; then
-            echo "No activation state found."
+            echo "No activation state found; application rollback is not possible or required."
+
+            if [ -f "$MIGRATED_MARKER" ]; then
+              MIGRATION_STATE="$(grep -m1 '^status=' "$MIGRATED_MARKER" | cut -d= -f2- || echo 'unknown')"
+              echo "WARNING: Production database migration execution was ${MIGRATION_STATE} during this run."
+              echo "Database was NOT rolled back or restored automatically."
+              echo "Migration marker preserved at: $MIGRATED_MARKER"
+              echo "Manual recovery backup path: ${SHARED_DIR}/backups/pre-migrate-${RELEASE_ID}.dump"
+            else
+              echo "No production database migration attempt marker found."
+            fi
+
             exit 0
           fi
 
@@ -694,6 +862,12 @@ jobs:
 
           if [ "$ACTIVE" != "$FAILED_TARGET" ]; then
             echo "Failed release is not active. No rollback required."
+            if [ -f "$MIGRATED_MARKER" ]; then
+              MIGRATION_STATE="$(grep -m1 '^status=' "$MIGRATED_MARKER" | cut -d= -f2- || echo 'unknown')"
+              echo "WARNING: Production database migration execution was ${MIGRATION_STATE} during this run."
+              echo "Database was NOT rolled back or restored automatically. Marker preserved at: $MIGRATED_MARKER"
+              echo "Manual recovery backup path: ${SHARED_DIR}/backups/pre-migrate-${RELEASE_ID}.dump"
+            fi
             rm -f "$PREV_FILE"
             exit 0
           fi
@@ -706,26 +880,61 @@ jobs:
               ;;
           esac
 
-          test -d "$PREVIOUS"
+          PREVIOUS_REAL="$(readlink -f "$PREVIOUS")"
+          case "$PREVIOUS_REAL" in
+            "$RELEASES_DIR"/*) ;;
+            *)
+              echo "ERROR: Resolved previous release escapes release directory: $PREVIOUS_REAL"
+              exit 1
+              ;;
+          esac
+
+          test -d "$PREVIOUS_REAL" && test -f "$PREVIOUS_REAL/manage.py" && test -x "$PREVIOUS_REAL/.venv/bin/gunicorn" || {
+            echo "ERROR: Previous release target is missing or invalid: $PREVIOUS_REAL"
+            exit 1
+          }
 
           TMP_LINK="${CURRENT_LINK}.rollback-${RELEASE_ID}"
-          rm -f "$TMP_LINK"
-          ln -s "$PREVIOUS" "$TMP_LINK"
-          mv -Tf "$TMP_LINK" "$CURRENT_LINK"
+          if [ "$(dirname "$TMP_LINK")" != "$(dirname "$CURRENT_LINK")" ]; then
+            echo "ERROR: Temporary rollback symlink must be in the same parent directory as active symlink."
+            exit 1
+          fi
+
+          # Atomic rollback swap (sudo required because /var/www/shilpavummiti is root-owned 0755).
+          trap 'sudo -n rm -f -- "$TMP_LINK" 2>/dev/null || true' EXIT
+          sudo -n rm -f -- "$TMP_LINK"
+          sudo -n ln -s "$PREVIOUS_REAL" "$TMP_LINK"
+          sudo -n mv -Tf "$TMP_LINK" "$CURRENT_LINK"
+          trap - EXIT
+
+          # Verify restored active symlink.
+          test -L "$CURRENT_LINK" || {
+            echo "ERROR: Active path is not a symlink after rollback: $CURRENT_LINK"
+            exit 1
+          }
+          ACTIVE_AFTER="$(readlink -f "$CURRENT_LINK")"
+          if [ "$ACTIVE_AFTER" != "$PREVIOUS_REAL" ]; then
+            echo "ERROR: Rollback symlink verification failed (got $ACTIVE_AFTER, expected $PREVIOUS_REAL)"
+            exit 1
+          fi
 
           sudo -n systemctl restart "$SERVICE_NAME"
           sleep 2
           sudo -n systemctl is-active --quiet "$SERVICE_NAME"
 
-          echo "Rolled back backend CODE to: $PREVIOUS"
+          echo "Rolled back backend CODE to: $PREVIOUS_REAL"
           if [ -f "$MIGRATED_MARKER" ]; then
-            echo "WARNING: Production database migrations WERE applied during this run."
-            echo "Database was NOT rolled back automatically and remains at the newer schema version."
-            echo "Manual recovery backup is located in /var/www/shilpavummiti/backend-shared/backups/pre-migrate-${RELEASE_ID}.dump"
+            MIGRATION_STATE="$(grep -m1 '^status=' "$MIGRATED_MARKER" | cut -d= -f2- || echo 'unknown')"
+            echo "WARNING: Production database migration execution was ${MIGRATION_STATE} during this run."
+            echo "Database schema may now be newer than or partially modified relative to the restored application code."
+            echo "Database was NOT rolled back or restored automatically."
+            echo "Migration marker preserved for manual recovery inspection: $MIGRATED_MARKER"
+            echo "Manual recovery backup is located at: ${SHARED_DIR}/backups/pre-migrate-${RELEASE_ID}.dump"
           else
-            echo "No database migrations were applied during this run (database untouched)."
+            echo "No database migrations were attempted during this run (database untouched)."
           fi
 
+          # Only remove previous-release state after rollback succeeds; preserve migration marker if present.
           rm -f "$PREV_FILE"
           REMOTE
 
@@ -754,11 +963,19 @@ jobs:
           set -euo pipefail
 
           PREV_FILE="/tmp/shilpa-backend-prev-${RELEASE_ID}"
+          MIGRATED_MARKER="/tmp/shilpa-backend-migrated-${RELEASE_ID}"
+          test -L "$CURRENT_LINK" || {
+            echo "ERROR: Active path is not a symlink; skipping cleanup."
+            exit 1
+          }
           CURRENT="$(readlink -f "$CURRENT_LINK")"
           PREVIOUS=""
 
           if [ -f "$PREV_FILE" ]; then
-            PREVIOUS="$(cat "$PREV_FILE")"
+            PREVIOUS_RAW="$(cat "$PREV_FILE")"
+            if [ -n "$PREVIOUS_RAW" ]; then
+              PREVIOUS="$(readlink -f "$PREVIOUS_RAW" 2>/dev/null || true)"
+            fi
           fi
 
           KEEP_RELEASES="${KEEP_RELEASES:-5}"
@@ -778,15 +995,20 @@ jobs:
 
           COUNT=0
           for RELEASE in "${RELEASES[@]}"; do
-            if [ "$RELEASE" = "$CURRENT" ] || [ "$RELEASE" = "$PREVIOUS" ]; then
+            if [ -L "$RELEASE" ]; then
+              echo "Skipping symlink during cleanup: $RELEASE"
+              continue
+            fi
+            RELEASE_REAL="$(readlink -f "$RELEASE")"
+            if [ "$RELEASE_REAL" = "$CURRENT" ] || { [ -n "$PREVIOUS" ] && [ "$RELEASE_REAL" = "$PREVIOUS" ]; }; then
               continue
             fi
 
             COUNT=$((COUNT + 1))
             if [ "$COUNT" -gt "$((KEEP_RELEASES - 2))" ]; then
-              case "$RELEASE" in
+              case "$RELEASE_REAL" in
                 "$RELEASES_DIR"/*)
-                  rm -rf -- "$RELEASE"
+                  rm -rf -- "$RELEASE_REAL"
                   ;;
                 *)
                   echo "ERROR: Refusing to delete outside release directory."
@@ -796,12 +1018,14 @@ jobs:
             fi
           done
 
-          rm -f "$PREV_FILE"
+          # Safe to remove rollback state and migration marker only after successful deploy & cleanup.
+          rm -f "$PREV_FILE" "$MIGRATED_MARKER"
           echo "Backend release cleanup completed."
           REMOTE
 
       # --------------------------------------------------
-      # 16. Cleanup remote temporary deployment files (EC2)
+      # 16. Cleanup remote temporary deployment archives (EC2)
+      #     Preserves rollback state (prev) and migration marker on failure for recovery.
       #     Never touches active/previous releases, .env, media, staticfiles, or backups.
       # --------------------------------------------------
       - name: Cleanup remote temporary files
@@ -818,12 +1042,15 @@ jobs:
             "${EC2_USER}@${EC2_HOST}" \
             "RELEASE_ID='${RELEASE_ID}' bash -s" <<'REMOTE'
           set -euo pipefail
+          if ! [[ "$RELEASE_ID" =~ ^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{7}$ ]]; then
+            echo "ERROR: Invalid RELEASE_ID format: $RELEASE_ID"
+            exit 1
+          fi
           rm -f -- \
             "/tmp/backend-${RELEASE_ID}.tar.gz" \
-            "/tmp/backend-${RELEASE_ID}.sha256" \
-            "/tmp/shilpa-backend-prev-${RELEASE_ID}" \
-            "/tmp/shilpa-backend-migrated-${RELEASE_ID}"
-          echo "Remote temporary backend files cleaned up."
+            "/tmp/backend-${RELEASE_ID}.sha256"
+          echo "Remote temporary deployment archive and checksum cleaned up."
+          echo "Rollback state and migration recovery markers (if any) were preserved."
           REMOTE
 
       # --------------------------------------------------
