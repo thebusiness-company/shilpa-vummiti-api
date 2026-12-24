@@ -1,0 +1,840 @@
+name: Deploy Shilpa Vummiti Django Backend
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      approve_migrations:
+        description: "Explicitly approve running pending Django migrations after a verified PostgreSQL backup"
+        type: boolean
+        required: false
+        default: false
+      migration_confirmation:
+        description: "Type APPLY-PRODUCTION-MIGRATIONS when approve_migrations is enabled"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shilpa-backend-production
+  cancel-in-progress: false
+
+env:
+  PYTHON_VERSION: "3.12"
+  RELEASES_DIR: /var/www/shilpavummiti/backend-releases
+  SHARED_DIR: /var/www/shilpavummiti/backend-shared
+  CURRENT_LINK: /var/www/shilpavummiti/backend
+  SERVICE_NAME: gunicorn-shilpavummiti.service
+  KEEP_RELEASES: "5"
+  API_HEALTHCHECK_URL: https://shilpavummiti.com/api/categories/
+  FRONTEND_HEALTHCHECK_URL: https://shilpavummiti.com/
+  DASHBOARD_HEALTHCHECK_URL: https://shilpavummiti.com/dashboard/
+
+jobs:
+  test-and-deploy:
+    name: Test and Deploy Django Backend
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      # --------------------------------------------------
+      # 1. Checkout
+      # --------------------------------------------------
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      # --------------------------------------------------
+      # 2. Setup Python 3.12
+      # --------------------------------------------------
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      # --------------------------------------------------
+      # 3. Normalize requirements.txt (handles UTF-16 LE BOM -> UTF-8 no BOM)
+      #    Preserves every pinned package version byte-for-byte logically.
+      # --------------------------------------------------
+      - name: Normalize requirements encoding
+        run: |
+          set -euo pipefail
+
+          python - /tmp/requirements-utf8.txt <<'PY'
+          import pathlib
+          import sys
+
+          src = pathlib.Path("requirements.txt")
+          dst = pathlib.Path(sys.argv[1])
+          raw = src.read_bytes()
+
+          if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
+              encoding = "utf-16"
+          elif raw.startswith(b"\xef\xbb\xbf"):
+              encoding = "utf-8-sig"
+          else:
+              encoding = "utf-8"
+
+          text = raw.decode(encoding)
+          lines = [line.strip() for line in text.splitlines() if line.strip()]
+
+          if not lines:
+              raise SystemExit("ERROR: Normalized requirements.txt is empty")
+
+          normalized = "\n".join(lines) + "\n"
+          encoded = normalized.encode("utf-8")
+
+          # Verify no BOM and no NUL bytes remain.
+          if encoded.startswith((b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")):
+              raise SystemExit("ERROR: Normalized requirements.txt still contains a BOM")
+          if b"\x00" in encoded:
+              raise SystemExit("ERROR: Normalized requirements.txt contains NUL bytes")
+
+          # Confirm exact logical line preservation against source decode.
+          recheck = [l for l in encoded.decode("utf-8").splitlines() if l]
+          if recheck != lines:
+              raise SystemExit("ERROR: Normalized requirements mismatch")
+
+          dst.write_bytes(encoded)
+          print(f"Normalized requirements.txt from {encoding} to UTF-8 (no BOM): {len(lines)} packages preserved.")
+          PY
+
+      # --------------------------------------------------
+      # 4. Install dependencies from normalized UTF-8 requirements
+      # --------------------------------------------------
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r /tmp/requirements-utf8.txt
+
+      # --------------------------------------------------
+      # 5. CI validation (dev settings + ephemeral test SECRET_KEY)
+      # --------------------------------------------------
+      - name: Django system check
+        env:
+          DJANGO_SETTINGS_MODULE: shilpa_vummiti.settings.dev
+        run: |
+          export SECRET_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(50))')"
+          python manage.py check
+
+      - name: Verify no missing migrations
+        env:
+          DJANGO_SETTINGS_MODULE: shilpa_vummiti.settings.dev
+        run: |
+          export SECRET_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(50))')"
+          python manage.py makemigrations --check --dry-run
+
+      - name: Run automated tests
+        env:
+          DJANGO_SETTINGS_MODULE: shilpa_vummiti.settings.dev
+        run: |
+          export SECRET_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(50))')"
+          python manage.py test --verbosity=2
+
+      # --------------------------------------------------
+      # 6. Detect migration file changes in this commit
+      # --------------------------------------------------
+      - name: Detect migration changes
+        run: |
+          set -euo pipefail
+          CHANGED_MIGRATIONS=""
+          if git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            CHANGED_MIGRATIONS="$(git diff --name-status HEAD~1 HEAD -- '*/migrations/*.py' || true)"
+          fi
+          if [ -n "$CHANGED_MIGRATIONS" ]; then
+            {
+              echo "### Migration files changed in this commit"
+              echo '```'
+              echo "$CHANGED_MIGRATIONS"
+              echo '```'
+              echo "- Production deployment will pause **before activation** if any migration is unapplied unless explicitly approved via \`workflow_dispatch\`."
+              echo "- Always use **expand-and-contract** backward-compatible migrations. A backup is **not** a substitute for backward compatibility."
+              echo "- If migrations succeed and a later deployment step fails, code rolls back **without** automatically rolling back or restoring PostgreSQL."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "WARNING: Migration files changed in this commit."
+          else
+            echo "No migration file changes detected between HEAD~1 and HEAD."
+          fi
+
+      # --------------------------------------------------
+      # 7. Build clean deployment artifact (strict exclusions + UTF-8 requirements.txt)
+      # --------------------------------------------------
+      - name: Package clean backend release
+        run: |
+          set -euo pipefail
+
+          RELEASE_ID="$(date -u +%Y%m%dT%H%M%SZ)-${GITHUB_SHA::7}"
+          echo "RELEASE_ID=$RELEASE_ID" >> "$GITHUB_ENV"
+
+          python - "/tmp/backend-${RELEASE_ID}.tar.gz" "/tmp/requirements-utf8.txt" <<'PY'
+          import os
+          import pathlib
+          import sys
+          import tarfile
+
+          archive_path = sys.argv[1]
+          normalized_req = pathlib.Path(sys.argv[2]).resolve()
+          root = pathlib.Path(".").resolve()
+
+          if not normalized_req.is_file():
+              raise SystemExit("ERROR: Normalized requirements file is missing")
+
+          EXCLUDED_DIRS = {
+              ".git",
+              ".github",
+              ".venv",
+              "venv",
+              "env",
+              "media",
+              "staticfiles",
+              "__pycache__",
+              ".pytest_cache",
+              ".mypy_cache",
+              ".idea",
+              ".vscode",
+          }
+          EXCLUDED_FILES = {
+              ".env",
+              "db.sqlite3",
+              ".DS_Store",
+              "Thumbs.db",
+          }
+          EXCLUDED_SUFFIXES = (".pyc", ".pyo", ".sqlite3", ".sqlite3-journal")
+
+          def is_excluded(rel: pathlib.PurePosixPath) -> bool:
+              parts = rel.parts
+              if any(p in EXCLUDED_DIRS for p in parts):
+                  return True
+              name = rel.name
+              if name in EXCLUDED_FILES or name.startswith(".env."):
+                  return True
+              if name.endswith(EXCLUDED_SUFFIXES):
+                  return True
+              return False
+
+          added = []
+          with tarfile.open(archive_path, "w:gz") as tar:
+              for dirpath, dirnames, filenames in os.walk(root):
+                  dirnames[:] = sorted(d for d in dirnames if d not in EXCLUDED_DIRS)
+                  for filename in sorted(filenames):
+                      full = pathlib.Path(dirpath) / filename
+                      rel = pathlib.PurePosixPath(full.relative_to(root).as_posix())
+                      if is_excluded(rel):
+                          continue
+                      if str(rel) == "requirements.txt":
+                          # Inject UTF-8 (no BOM) requirements.txt instead of raw UTF-16 LE file.
+                          tar.add(normalized_req, arcname="requirements.txt", recursive=False)
+                      else:
+                          tar.add(full, arcname=str(rel), recursive=False)
+                      added.append(str(rel))
+
+          # Double-check archive contains no forbidden paths and UTF-8 requirements.txt.
+          with tarfile.open(archive_path, "r:gz") as tar:
+              for member in tar.getmembers():
+                  rel = pathlib.PurePosixPath(member.name)
+                  if is_excluded(rel):
+                      raise SystemExit(f"Forbidden path leaked into artifact: {member.name}")
+              req_member = tar.extractfile("requirements.txt")
+              if req_member is None:
+                  raise SystemExit("Archive missing requirements.txt")
+              req_bytes = req_member.read()
+              if req_bytes.startswith((b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")) or b"\x00" in req_bytes:
+                  raise SystemExit("Archive requirements.txt is not clean UTF-8 without BOM")
+              req_bytes.decode("utf-8")
+
+          if "manage.py" not in added or "requirements.txt" not in added:
+              raise SystemExit("Archive missing required Django files (manage.py / requirements.txt)")
+
+          print(f"Packaged {len(added)} clean files (with UTF-8 requirements.txt) into {archive_path}")
+          PY
+
+          sha256sum "/tmp/backend-${RELEASE_ID}.tar.gz" \
+            > "/tmp/backend-${RELEASE_ID}.sha256"
+
+      # --------------------------------------------------
+      # 8. Configure SSH (strict host-key verification)
+      # --------------------------------------------------
+      - name: Configure SSH
+        id: ssh_config
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          EC2_SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_PRIVATE_KEY }}
+          EC2_KNOWN_HOSTS: ${{ secrets.EC2_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+
+          test -n "$EC2_HOST"
+          test -n "$EC2_USER"
+          test -n "$EC2_SSH_PRIVATE_KEY"
+          test -n "$EC2_KNOWN_HOSTS"
+
+          install -m 700 -d ~/.ssh
+
+          printf '%s\n' "$EC2_SSH_PRIVATE_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+
+          printf '%s\n' "$EC2_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+          ssh-keygen -F "$EC2_HOST" -f ~/.ssh/known_hosts >/dev/null
+
+          echo "SSH configuration validated."
+
+      # --------------------------------------------------
+      # 9. Verify EC2 prerequisites (read-only checks; no chown/chmod changes)
+      # --------------------------------------------------
+      - name: Verify EC2 prerequisites
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+        run: |
+          set -euo pipefail
+
+          ssh -i ~/.ssh/id_deploy \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=15 \
+            "${EC2_USER}@${EC2_HOST}" \
+            "RELEASES_DIR='${RELEASES_DIR}' \
+             SHARED_DIR='${SHARED_DIR}' \
+             CURRENT_LINK='${CURRENT_LINK}' \
+             SERVICE_NAME='${SERVICE_NAME}' \
+             bash -s" <<'REMOTE'
+          set -euo pipefail
+
+          whoami
+          test -d "$RELEASES_DIR" && test -w "$RELEASES_DIR" || {
+            echo "ERROR: $RELEASES_DIR must exist and be writable by deploy user."
+            exit 1
+          }
+          test -f "$SHARED_DIR/.env" && test -r "$SHARED_DIR/.env" || {
+            echo "ERROR: Persistent env file missing or unreadable at $SHARED_DIR/.env"
+            exit 1
+          }
+          ENV_MODE="$(stat -c '%a' "$SHARED_DIR/.env")"
+          # Ensure .env is not world-readable (last octal digit must be 0).
+          if [ "${ENV_MODE: -1}" != "0" ]; then
+            echo "ERROR: $SHARED_DIR/.env is world-readable (mode $ENV_MODE). Restrict to 0640 or stricter."
+            exit 1
+          fi
+          test -d "$SHARED_DIR/media" && test -r "$SHARED_DIR/media" || {
+            echo "ERROR: Persistent media directory missing or unreadable at $SHARED_DIR/media"
+            exit 1
+          }
+          test -d "$SHARED_DIR/staticfiles" && test -w "$SHARED_DIR/staticfiles" || {
+            echo "ERROR: Persistent staticfiles directory missing or not writable by deploy user at $SHARED_DIR/staticfiles"
+            exit 1
+          }
+          test -d "$SHARED_DIR/backups" && test -w "$SHARED_DIR/backups" || {
+            echo "ERROR: Backup directory $SHARED_DIR/backups must exist and be writable by deploy user."
+            exit 1
+          }
+          if [ -e "$CURRENT_LINK" ] && [ ! -L "$CURRENT_LINK" ]; then
+            echo "ERROR: $CURRENT_LINK is currently a real directory, not a symlink."
+            echo "Complete the one-time safe symlink transition before running automated deploys."
+            exit 1
+          fi
+          command -v python3 >/dev/null
+          command -v pg_isready >/dev/null
+          command -v pg_dump >/dev/null
+          command -v pg_restore >/dev/null
+          sudo -n systemctl status "$SERVICE_NAME" --no-pager >/dev/null || {
+            echo "ERROR: Passwordless sudo is required for systemctl on $SERVICE_NAME."
+            exit 1
+          }
+
+          echo "EC2 backend prerequisites verified."
+          REMOTE
+
+      # --------------------------------------------------
+      # 10. Upload release artifact
+      # --------------------------------------------------
+      - name: Upload release
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+        run: |
+          set -euo pipefail
+
+          scp -i ~/.ssh/id_deploy \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=15 \
+            "/tmp/backend-${RELEASE_ID}.tar.gz" \
+            "/tmp/backend-${RELEASE_ID}.sha256" \
+            "${EC2_USER}@${EC2_HOST}:/tmp/"
+
+      # --------------------------------------------------
+      # 11. Prepare isolated release, migration safety gate & collectstatic
+      # --------------------------------------------------
+      - name: Prepare release and run migration safety gate
+        id: prepare
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          APPROVE_MIGRATIONS: ${{ inputs.approve_migrations || 'false' }}
+          MIGRATION_CONFIRMATION: ${{ inputs.migration_confirmation || '' }}
+        run: |
+          set -euo pipefail
+
+          ssh -i ~/.ssh/id_deploy \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            "${EC2_USER}@${EC2_HOST}" \
+            "RELEASE_ID='${RELEASE_ID}' \
+             RELEASES_DIR='${RELEASES_DIR}' \
+             SHARED_DIR='${SHARED_DIR}' \
+             APPROVE_MIGRATIONS='${APPROVE_MIGRATIONS}' \
+             MIGRATION_CONFIRMATION='${MIGRATION_CONFIRMATION}' \
+             bash -s" <<'REMOTE'
+
+          set -euo pipefail
+
+          ARCHIVE="/tmp/backend-${RELEASE_ID}.tar.gz"
+          CHECKSUM="/tmp/backend-${RELEASE_ID}.sha256"
+          TARGET="${RELEASES_DIR}/${RELEASE_ID}"
+          MIGRATED_MARKER="/tmp/shilpa-backend-migrated-${RELEASE_ID}"
+
+          cd /tmp
+          sha256sum -c "$(basename "$CHECKSUM")"
+
+          if [ -e "$TARGET" ]; then
+            echo "ERROR: Release already exists: $TARGET"
+            exit 1
+          fi
+
+          mkdir -m 0755 "$TARGET"
+
+          # Safe archive extraction.
+          python3 - "$ARCHIVE" "$TARGET" <<'PY'
+          import pathlib
+          import sys
+          import tarfile
+
+          archive = sys.argv[1]
+          destination = pathlib.Path(sys.argv[2]).resolve()
+          seen = set()
+
+          with tarfile.open(archive, "r:gz") as tar:
+              members = tar.getmembers()
+              if not members:
+                  raise SystemExit("Empty release archive")
+
+              for member in members:
+                  path = pathlib.PurePosixPath(member.name)
+                  if path.is_absolute() or ".." in path.parts:
+                      raise SystemExit(f"Unsafe archive path: {member.name}")
+                  normalized = str(path)
+                  if normalized in seen:
+                      raise SystemExit(f"Duplicate archive path: {member.name}")
+                  seen.add(normalized)
+                  if not (member.isfile() or member.isdir()):
+                      raise SystemExit(f"Unsupported archive member: {member.name}")
+                  resolved = (destination / member.name).resolve()
+                  if not resolved.is_relative_to(destination):
+                      raise SystemExit(f"Archive path escapes destination: {member.name}")
+
+              tar.extractall(destination, members=members, filter="data")
+
+          if not (destination / "manage.py").is_file():
+              raise SystemExit("Release manage.py is missing")
+          req_path = destination / "requirements.txt"
+          if not req_path.is_file():
+              raise SystemExit("Release requirements.txt is missing")
+          req_bytes = req_path.read_bytes()
+          if req_bytes.startswith((b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")) or b"\x00" in req_bytes:
+              raise SystemExit("Release requirements.txt is not clean UTF-8 without BOM")
+          req_bytes.decode("utf-8")
+          PY
+
+          # Link persistent runtime state without altering ownership or permissions.
+          ln -sfn "${SHARED_DIR}/.env" "${TARGET}/.env"
+          ln -sfn "${SHARED_DIR}/media" "${TARGET}/media"
+          ln -sfn "${SHARED_DIR}/staticfiles" "${TARGET}/staticfiles"
+
+          # Build an isolated virtualenv per release for atomic dependency rollback.
+          python3 -m venv "${TARGET}/.venv"
+          "${TARGET}/.venv/bin/python" -m pip install --upgrade pip --quiet
+          "${TARGET}/.venv/bin/pip" install -r "${TARGET}/requirements.txt" --quiet
+
+          # Ensure Gunicorn (www-data) can read code & execute venv binaries while preventing group/other writes.
+          chmod -R go-w,a+rX "$TARGET"
+
+          cd "$TARGET"
+          export DJANGO_SETTINGS_MODULE="shilpa_vummiti.settings.prod"
+
+          # Django system check against production settings (without printing secrets).
+          "${TARGET}/.venv/bin/python" manage.py check
+
+          # Check for pending migrations (read-only).
+          if "${TARGET}/.venv/bin/python" manage.py migrate --check --noinput; then
+            echo "No pending database migrations."
+          else
+            echo "Pending database migrations detected:"
+            "${TARGET}/.venv/bin/python" manage.py migrate --plan --noinput
+
+            if [ "$APPROVE_MIGRATIONS" != "true" ] || [ "$MIGRATION_CONFIRMATION" != "APPLY-PRODUCTION-MIGRATIONS" ]; then
+              echo "ERROR: Pending migrations require explicit approval."
+              echo "Re-run via workflow_dispatch with approve_migrations=true and migration_confirmation=APPLY-PRODUCTION-MIGRATIONS."
+              exit 1
+            fi
+
+            # Backup uses exact env var names verified from shilpa_vummiti/settings/prod.py:
+            # DB_NAME, DB_USER, DB_PASSWORD, DB_HOST (optional for Unix socket), DB_PORT (default 5432).
+            BACKUP_FILE="${SHARED_DIR}/backups/pre-migrate-${RELEASE_ID}.dump"
+            echo "Validating PostgreSQL connectivity and creating pre-migration backup..."
+
+            "${TARGET}/.venv/bin/python" - "$BACKUP_FILE" <<'PY'
+          import os
+          import pathlib
+          import subprocess
+          import sys
+          from dotenv import load_dotenv
+
+          load_dotenv(".env")
+          backup_path = pathlib.Path(sys.argv[1])
+
+          db_name = os.getenv("DB_NAME")
+          db_user = os.getenv("DB_USER")
+          db_password = os.getenv("DB_PASSWORD")
+          db_host = os.getenv("DB_HOST")
+          db_port = str(os.getenv("DB_PORT") or "5432")
+
+          if not db_name or not db_user:
+              raise SystemExit("ERROR: Missing required DB_NAME or DB_USER in .env")
+          if db_password is None or db_password == "":
+              raise SystemExit("ERROR: Missing required DB_PASSWORD in .env")
+
+          env = os.environ.copy()
+          env["PGPASSWORD"] = db_password
+
+          conn_args = ["-U", db_user, "-d", db_name, "-p", db_port]
+          if db_host:
+              conn_args = ["-h", db_host] + conn_args
+
+          # Validate connectivity before starting backup.
+          subprocess.run(["pg_isready"] + conn_args, env=env, check=True, stdout=subprocess.DEVNULL)
+
+          # Create backup with 0600 permissions from creation (no world-readable race window).
+          os.umask(0o077)
+          try:
+              subprocess.run(
+                  ["pg_dump", "-Fc"] + conn_args + ["-f", str(backup_path)],
+                  env=env,
+                  check=True,
+              )
+              os.chmod(backup_path, 0o600)
+              if not backup_path.is_file() or backup_path.stat().st_size == 0:
+                  raise SystemExit("ERROR: Backup file is missing or empty")
+              # Validate custom-format archive integrity.
+              subprocess.run(
+                  ["pg_restore", "--list", str(backup_path)],
+                  check=True,
+                  stdout=subprocess.DEVNULL,
+              )
+          except Exception:
+              backup_path.unlink(missing_ok=True)
+              raise
+
+          print(f"Verified PostgreSQL backup created ({backup_path.stat().st_size} bytes, mode 0600).")
+          PY
+
+            echo "Backup location: $BACKUP_FILE"
+            echo "NOTE: A backup is NOT a substitute for backward-compatible expand-and-contract migrations."
+            echo "Applying approved production migrations..."
+            "${TARGET}/.venv/bin/python" manage.py migrate --noinput
+            printf '%s' "migrated" > "$MIGRATED_MARKER"
+            chmod 600 "$MIGRATED_MARKER"
+            echo "Production migrations applied successfully."
+          fi
+
+          # Collect static files non-destructively (never uses --clear).
+          "${TARGET}/.venv/bin/python" manage.py collectstatic --noinput
+
+          echo "Release prepared and validated: $TARGET"
+          REMOTE
+
+      # --------------------------------------------------
+      # 12. Activate release atomically and restart Gunicorn
+      # --------------------------------------------------
+      - name: Activate release and restart Gunicorn
+        id: activate
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+        run: |
+          set -euo pipefail
+
+          ssh -i ~/.ssh/id_deploy \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            "${EC2_USER}@${EC2_HOST}" \
+            "RELEASE_ID='${RELEASE_ID}' \
+             RELEASES_DIR='${RELEASES_DIR}' \
+             CURRENT_LINK='${CURRENT_LINK}' \
+             SERVICE_NAME='${SERVICE_NAME}' \
+             bash -s" <<'REMOTE'
+
+          set -euo pipefail
+
+          TARGET="${RELEASES_DIR}/${RELEASE_ID}"
+          PREV_FILE="/tmp/shilpa-backend-prev-${RELEASE_ID}"
+          TMP_LINK="${CURRENT_LINK}.tmp-${RELEASE_ID}"
+
+          test -d "$TARGET"
+          test -L "$CURRENT_LINK"
+
+          PREVIOUS="$(readlink -f "$CURRENT_LINK")"
+          case "$PREVIOUS" in
+            "$RELEASES_DIR"/*) ;;
+            *)
+              echo "ERROR: Current symlink points outside release directory: $PREVIOUS"
+              exit 1
+              ;;
+          esac
+          test -d "$PREVIOUS"
+
+          # Persist rollback target before activation.
+          printf '%s' "$PREVIOUS" > "$PREV_FILE"
+          chmod 600 "$PREV_FILE"
+
+          # Atomic symlink activation.
+          rm -f "$TMP_LINK"
+          ln -s "$TARGET" "$TMP_LINK"
+          mv -Tf "$TMP_LINK" "$CURRENT_LINK"
+
+          # Restart Gunicorn safely and confirm active status.
+          sudo -n systemctl restart "$SERVICE_NAME"
+          sleep 2
+          sudo -n systemctl is-active --quiet "$SERVICE_NAME"
+
+          echo "Activated backend release: $TARGET"
+          REMOTE
+
+      # --------------------------------------------------
+      # 13. Verify production API, frontend, and admin dashboard
+      # --------------------------------------------------
+      - name: Verify live backend and existing routes
+        id: healthcheck
+        env:
+          API_HEALTHCHECK_URL: ${{ env.API_HEALTHCHECK_URL }}
+          FRONTEND_HEALTHCHECK_URL: ${{ env.FRONTEND_HEALTHCHECK_URL }}
+          DASHBOARD_HEALTHCHECK_URL: ${{ env.DASHBOARD_HEALTHCHECK_URL }}
+        run: |
+          set -euo pipefail
+
+          for attempt in $(seq 1 12); do
+            if curl --fail --silent --show-error --max-time 10 \
+              "$API_HEALTHCHECK_URL" -o /tmp/api-categories.json; then
+              break
+            fi
+
+            if [ "$attempt" -eq 12 ]; then
+              echo "ERROR: Backend API health check failed: $API_HEALTHCHECK_URL"
+              exit 1
+            fi
+
+            sleep 5
+          done
+
+          python3 -c 'import json; data = json.load(open("/tmp/api-categories.json")); assert isinstance(data, list), "Expected JSON list from /api/categories/"'
+
+          curl --fail --silent --show-error --location --max-time 10 \
+            "$FRONTEND_HEALTHCHECK_URL" -o /dev/null
+
+          curl --fail --silent --show-error --location --max-time 10 \
+            "$DASHBOARD_HEALTHCHECK_URL" | grep -q '/dashboard/assets/'
+
+          echo "Backend API, customer frontend, and admin dashboard verified."
+
+      # --------------------------------------------------
+      # 14. Rollback application code ONLY on failure
+      #     (Never automatically rolls back or restores PostgreSQL)
+      # --------------------------------------------------
+      - name: Rollback code on deployment failure
+        if: failure() && steps.activate.outcome != 'skipped'
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+        run: |
+          set -euo pipefail
+
+          ssh -i ~/.ssh/id_deploy \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            "${EC2_USER}@${EC2_HOST}" \
+            "RELEASE_ID='${RELEASE_ID}' \
+             RELEASES_DIR='${RELEASES_DIR}' \
+             CURRENT_LINK='${CURRENT_LINK}' \
+             SERVICE_NAME='${SERVICE_NAME}' \
+             bash -s" <<'REMOTE'
+
+          set -euo pipefail
+
+          PREV_FILE="/tmp/shilpa-backend-prev-${RELEASE_ID}"
+          MIGRATED_MARKER="/tmp/shilpa-backend-migrated-${RELEASE_ID}"
+          FAILED_TARGET="${RELEASES_DIR}/${RELEASE_ID}"
+
+          if [ ! -f "$PREV_FILE" ]; then
+            echo "No activation state found."
+            exit 0
+          fi
+
+          PREVIOUS="$(cat "$PREV_FILE")"
+          ACTIVE="$(readlink -f "$CURRENT_LINK" 2>/dev/null || true)"
+
+          if [ "$ACTIVE" != "$FAILED_TARGET" ]; then
+            echo "Failed release is not active. No rollback required."
+            rm -f "$PREV_FILE"
+            exit 0
+          fi
+
+          case "$PREVIOUS" in
+            "$RELEASES_DIR"/*) ;;
+            *)
+              echo "ERROR: Invalid previous release path: $PREVIOUS"
+              exit 1
+              ;;
+          esac
+
+          test -d "$PREVIOUS"
+
+          TMP_LINK="${CURRENT_LINK}.rollback-${RELEASE_ID}"
+          rm -f "$TMP_LINK"
+          ln -s "$PREVIOUS" "$TMP_LINK"
+          mv -Tf "$TMP_LINK" "$CURRENT_LINK"
+
+          sudo -n systemctl restart "$SERVICE_NAME"
+          sleep 2
+          sudo -n systemctl is-active --quiet "$SERVICE_NAME"
+
+          echo "Rolled back backend CODE to: $PREVIOUS"
+          if [ -f "$MIGRATED_MARKER" ]; then
+            echo "WARNING: Production database migrations WERE applied during this run."
+            echo "Database was NOT rolled back automatically and remains at the newer schema version."
+            echo "Manual recovery backup is located in /var/www/shilpavummiti/backend-shared/backups/pre-migrate-${RELEASE_ID}.dump"
+          else
+            echo "No database migrations were applied during this run (database untouched)."
+          fi
+
+          rm -f "$PREV_FILE"
+          REMOTE
+
+      # --------------------------------------------------
+      # 15. Cleanup old releases (retain at least KEEP_RELEASES)
+      # --------------------------------------------------
+      - name: Cleanup old releases
+        if: success()
+        continue-on-error: true
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+        run: |
+          set -euo pipefail
+
+          ssh -i ~/.ssh/id_deploy \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            "${EC2_USER}@${EC2_HOST}" \
+            "RELEASE_ID='${RELEASE_ID}' \
+             RELEASES_DIR='${RELEASES_DIR}' \
+             CURRENT_LINK='${CURRENT_LINK}' \
+             KEEP_RELEASES='${KEEP_RELEASES}' \
+             bash -s" <<'REMOTE'
+
+          set -euo pipefail
+
+          PREV_FILE="/tmp/shilpa-backend-prev-${RELEASE_ID}"
+          CURRENT="$(readlink -f "$CURRENT_LINK")"
+          PREVIOUS=""
+
+          if [ -f "$PREV_FILE" ]; then
+            PREVIOUS="$(cat "$PREV_FILE")"
+          fi
+
+          KEEP_RELEASES="${KEEP_RELEASES:-5}"
+          if ! [[ "$KEEP_RELEASES" =~ ^[0-9]+$ ]] || [ "$KEEP_RELEASES" -lt 3 ]; then
+            echo "ERROR: KEEP_RELEASES must be an integer >= 3."
+            exit 1
+          fi
+
+          mapfile -t RELEASES < <(
+            find "$RELEASES_DIR" \
+              -mindepth 1 -maxdepth 1 \
+              -type d \
+              -printf '%T@ %p\n' |
+              sort -rn |
+              cut -d' ' -f2-
+          )
+
+          COUNT=0
+          for RELEASE in "${RELEASES[@]}"; do
+            if [ "$RELEASE" = "$CURRENT" ] || [ "$RELEASE" = "$PREVIOUS" ]; then
+              continue
+            fi
+
+            COUNT=$((COUNT + 1))
+            if [ "$COUNT" -gt "$((KEEP_RELEASES - 2))" ]; then
+              case "$RELEASE" in
+                "$RELEASES_DIR"/*)
+                  rm -rf -- "$RELEASE"
+                  ;;
+                *)
+                  echo "ERROR: Refusing to delete outside release directory."
+                  exit 1
+                  ;;
+              esac
+            fi
+          done
+
+          rm -f "$PREV_FILE"
+          echo "Backend release cleanup completed."
+          REMOTE
+
+      # --------------------------------------------------
+      # 16. Cleanup remote temporary deployment files (EC2)
+      #     Never touches active/previous releases, .env, media, staticfiles, or backups.
+      # --------------------------------------------------
+      - name: Cleanup remote temporary files
+        if: always() && steps.ssh_config.outcome == 'success' && env.RELEASE_ID != ''
+        continue-on-error: true
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+        run: |
+          ssh -i ~/.ssh/id_deploy \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=15 \
+            "${EC2_USER}@${EC2_HOST}" \
+            "RELEASE_ID='${RELEASE_ID}' bash -s" <<'REMOTE'
+          set -euo pipefail
+          rm -f -- \
+            "/tmp/backend-${RELEASE_ID}.tar.gz" \
+            "/tmp/backend-${RELEASE_ID}.sha256" \
+            "/tmp/shilpa-backend-prev-${RELEASE_ID}" \
+            "/tmp/shilpa-backend-migrated-${RELEASE_ID}"
+          echo "Remote temporary backend files cleaned up."
+          REMOTE
+
+      # --------------------------------------------------
+      # 17. Cleanup runner secrets and temporary files
+      # --------------------------------------------------
+      - name: Cleanup runner secrets
+        if: always()
+        run: |
+          rm -f ~/.ssh/id_deploy
+          rm -f ~/.ssh/known_hosts
+          rm -f /tmp/backend-*.tar.gz
+          rm -f /tmp/backend-*.sha256
+          rm -f /tmp/requirements-utf8.txt
+          rm -f /tmp/api-categories.json
