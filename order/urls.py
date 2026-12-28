@@ -11,6 +11,7 @@ from .views import (
     AdminOrderDetailView,
     AdminOrderUpdateView,
     AdminOrderDeleteView,
+    ReconcileOrderPaymentView,
 )
 
 urlpatterns = [
@@ -20,6 +21,7 @@ urlpatterns = [
     path('delete-address/', DeleteUserAddressView.as_view(), name='delete-address'),
     path('cancel-order/', CancelPaymentView.as_view(), name='cancel-order'),
     path('order/<int:order_id>/', OrderDetailView.as_view(), name='order-detail'),
+    path('order/<int:order_id>/reconcile/', ReconcileOrderPaymentView.as_view(), name='order-reconcile'),
     path('my-orders/', UserOrdersView.as_view(), name='user-orders'),
     path('admin/orders/', AdminOrderListView.as_view(), name='admin-orders-list'),
     path('admin/orders/<int:order_id>/', AdminOrderDetailView.as_view(), name='admin-order-detail'),

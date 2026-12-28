@@ -22,11 +22,13 @@ from django.conf.urls.static import static
 from allauth.socialaccount.providers.google.views import GoogleOAuth2Adapter
 from dj_rest_auth.registration.views import SocialLoginView
 from core.views import JWTSocialLoginView
+from order.views import RazorpayWebhookView
 class GoogleLogin(JWTSocialLoginView):
     adapter_class = GoogleOAuth2Adapter
 
 urlpatterns = [
     path('admin/', admin.site.urls),
+    path('api/v1/payments/razorpay/webhook/', RazorpayWebhookView.as_view(), name='razorpay-webhook'),
     path('api/',include('product.urls')),
     path('api/', include('core.urls')),
     path('api/', include('order.urls')),

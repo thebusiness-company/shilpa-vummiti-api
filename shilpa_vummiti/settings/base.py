@@ -4,9 +4,8 @@ from pathlib import Path
 from datetime import timedelta
 from dotenv import load_dotenv
 
-load_dotenv()
-
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
+load_dotenv(BASE_DIR / ".env")
 
 SECRET_KEY = os.getenv("SECRET_KEY")
 DEBUG = os.getenv("DEBUG", "False") == "True"
@@ -112,8 +111,18 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
 CORS_ALLOW_ALL_ORIGINS = True
 
-RAZORPAY_KEY_ID = os.getenv("RAZORPAY_KEY_ID")
-RAZORPAY_KEY_SECRET = os.getenv("RAZORPAY_KEY_SECRET")
+def _clean_env(name):
+    raw = os.getenv(name)
+    if raw is None:
+        return None
+    cleaned = raw.strip()
+    return cleaned or None
+
+
+RAZORPAY_KEY_ID = _clean_env("RAZORPAY_KEY_ID")
+RAZORPAY_KEY_SECRET = _clean_env("RAZORPAY_KEY_SECRET")
+RAZORPAY_WEBHOOK_SECRET = _clean_env("RAZORPAY_WEBHOOK_SECRET")
+RAZORPAY_EXPECTED_MODE = _clean_env("RAZORPAY_EXPECTED_MODE")
 
 EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
 EMAIL_HOST = 'smtp.gmail.com'

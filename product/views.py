@@ -306,11 +306,25 @@ class ProductDetailBySlugView(APIView):
 class CartItemAPIView(APIView):
     def post(self, request):
         try:
-            cart_code = request.data.get("cart_code")
+            cart_code = (request.data.get("cart_code") or "").strip()
             product_id = request.data.get("product_id")
-            product_size =request.data.get("selectedSize")
+            product_size = request.data.get("selectedSize")
+
+            if not cart_code:
+                return Response({"error": "cart_code is required"}, status=status.HTTP_400_BAD_REQUEST)
+            if not product_id:
+                return Response({"error": "product_id is required"}, status=status.HTTP_400_BAD_REQUEST)
 
             cart, _ = Cart.objects.get_or_create(cart_code=cart_code)
+            if cart.paid:
+                return Response(
+                    {
+                        "error": "This cart has already been paid. Please start a new cart.",
+                        "code": "CART_ALREADY_PAID",
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
             product = Product.objects.get(id=product_id)
 
             cartitem, created = CartItem.objects.get_or_create(cart=cart, product=product)
@@ -322,7 +336,7 @@ class CartItemAPIView(APIView):
                 )
 
             cartitem.quantity = 1
-            cartitem.product_size=product_size
+            cartitem.product_size = product_size
             cartitem.save()
 
             serializer = CartItemSerializer(cartitem)
@@ -337,15 +351,20 @@ class CartItemAPIView(APIView):
             return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
 
     def get(self, request):
-        cart_code = request.query_params.get("cart_code")
+        cart_code = (request.query_params.get("cart_code") or "").strip()
         if not cart_code:
             return Response({"error": "cart_code is required"}, status=status.HTTP_400_BAD_REQUEST)
 
         try:
             cart = Cart.objects.get(cart_code=cart_code)
-            cart_items = CartItem.objects.filter(cart=cart)
+            if cart.paid:
+                # Never expose purchased cart items as an active shopping cart,
+                # while keeping Cart/CartItem rows intact for historical Orders.
+                return Response({"data": [], "cart_paid": True}, status=status.HTTP_200_OK)
+
+            cart_items = CartItem.objects.filter(cart=cart).select_related("product")
             serializer = CartItemSerializer(cart_items, many=True)
-            return Response({"data": serializer.data}, status=status.HTTP_200_OK)
+            return Response({"data": serializer.data, "cart_paid": False}, status=status.HTTP_200_OK)
         except Cart.DoesNotExist:
             return Response({"error": "Cart not found"}, status=status.HTTP_404_NOT_FOUND)
     
@@ -357,22 +376,29 @@ class CartItemDetailAPIView(generics.RetrieveUpdateDestroyAPIView):
 
 @api_view(['GET'])
 def product_in_cart(request):
-    cart_code = request.query_params.get('cart_code')
-    product_id = request.query_params.get('product_id')
-    
+    cart_code = (request.query_params.get('cart_code') or '').strip()
+    product_id = (request.query_params.get('product_id') or '').strip()
+
     if not cart_code or not product_id:
         return Response({'error': 'cart_code and product_id are required'}, status=status.HTTP_400_BAD_REQUEST)
+
     try:
-        cart = Cart.objects.get(cart_code=cart_code)
-        product = Product.objects.get(id=product_id)
-        product_exists_in_cart = CartItem.objects.filter(cart=cart, product=product).exists()
-        return Response({'product_in_cart': product_exists_in_cart})
-    except Cart.DoesNotExist:
-        return Response({'error': 'Cart not found'}, status=status.HTTP_404_NOT_FOUND)
+        product_id_int = int(product_id)
+    except (TypeError, ValueError):
+        return Response({'error': 'product_id must be a valid integer'}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        product = Product.objects.get(id=product_id_int)
     except Product.DoesNotExist:
         return Response({'error': 'Product not found'}, status=status.HTTP_404_NOT_FOUND)
-    except Exception as e:
-        return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+    cart = Cart.objects.filter(cart_code=cart_code).first()
+    if cart is None or cart.paid:
+        # New client-side cart codes have no DB row yet, and paid carts are no longer active.
+        return Response({'product_in_cart': False}, status=status.HTTP_200_OK)
+
+    product_exists_in_cart = CartItem.objects.filter(cart=cart, product=product).exists()
+    return Response({'product_in_cart': product_exists_in_cart}, status=status.HTTP_200_OK)
     
 class WishlistView(APIView):
     def get(self, request):
@@ -417,14 +443,39 @@ class WishlistView(APIView):
 
 
 class CartProductStatus(APIView):
-    
     def get(self, request):
-        cart_code = request.query_params.get("cart_code")
+        cart_code = (request.query_params.get("cart_code") or "").strip()
         if not cart_code:
             return Response({"error": "cart_code is required"}, status=status.HTTP_400_BAD_REQUEST)
-        try:
-            cart = Cart.objects.get(cart_code=cart_code,paid =False)
-            serializer = SimpleCartSerializer(cart)
-            return Response({"data": serializer.data}, status=status.HTTP_200_OK)
-        except Cart.DoesNotExist:
-            return Response({"error": "Cart not found"}, status=status.HTTP_404_NOT_FOUND)  
+
+        cart = Cart.objects.filter(cart_code=cart_code).first()
+        if cart is None:
+            # A newly generated client-side cart_code has no DB row until an item is added.
+            # Return an empty cart status instead of 404 without creating empty DB rows on GET.
+            return Response(
+                {
+                    "data": {
+                        "id": None,
+                        "cart_code": cart_code,
+                        "num_of_items": 0,
+                    },
+                    "cart_paid": False,
+                },
+                status=status.HTTP_200_OK,
+            )
+
+        if cart.paid:
+            return Response(
+                {
+                    "data": {
+                        "id": None,
+                        "cart_code": cart_code,
+                        "num_of_items": 0,
+                    },
+                    "cart_paid": True,
+                },
+                status=status.HTTP_200_OK,
+            )
+
+        serializer = SimpleCartSerializer(cart)
+        return Response({"data": serializer.data, "cart_paid": False}, status=status.HTTP_200_OK)  
