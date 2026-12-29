@@ -320,8 +320,10 @@ def _apply_payment_event(
     if not rzp_order_id:
         return RazorpayWebhookEvent.STATUS_IGNORED, "missing_order_id"
 
+    # Lock only order_order: Order.address is nullable (LEFT OUTER JOIN),
+    # which PostgreSQL rejects under bare FOR UPDATE.
     order = (
-        Order.objects.select_for_update()
+        Order.objects.select_for_update(of=("self",))
         .select_related("cart", "address")
         .filter(razorpay_order_id=rzp_order_id)
         .first()
@@ -463,8 +465,9 @@ def _apply_refund_event(
     if not rzp_payment_id:
         return RazorpayWebhookEvent.STATUS_IGNORED, "missing_payment_id"
 
+    # Lock only order_payment here; order_order is locked explicitly on the next query.
     payment = (
-        Payment.objects.select_for_update()
+        Payment.objects.select_for_update(of=("self",))
         .select_related("order")
         .filter(razorpay_payment_id=rzp_payment_id)
         .first()
@@ -623,8 +626,9 @@ def reconcile_order_payment(order_id: int, razorpay_client) -> tuple[Order, str]
     Skips external API calls if the order is already authoritatively confirmed/refunded.
     """
     with transaction.atomic():
+        # Lock only order_order: Order.address is nullable (LEFT OUTER JOIN).
         order = (
-            Order.objects.select_for_update()
+            Order.objects.select_for_update(of=("self",))
             .select_related("cart", "address")
             .get(pk=order_id)
         )
@@ -652,8 +656,9 @@ def reconcile_order_payment(order_id: int, razorpay_client) -> tuple[Order, str]
 
     event_type = f"payment.{chosen.get('status')}"
     with transaction.atomic():
+        # Lock only order_order: Order.address is nullable (LEFT OUTER JOIN).
         order = (
-            Order.objects.select_for_update()
+            Order.objects.select_for_update(of=("self",))
             .select_related("cart", "address")
             .get(pk=order_id)
         )

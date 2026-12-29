@@ -312,8 +312,10 @@ class VerifyPaymentView(APIView):
             # confirmation comes exclusively from verified Razorpay webhooks or
             # server-side Razorpay API reconciliation.
             with transaction.atomic():
+                # Lock only order_order: Order.address is nullable (LEFT OUTER JOIN),
+                # which PostgreSQL rejects under bare FOR UPDATE.
                 order = (
-                    Order.objects.select_for_update()
+                    Order.objects.select_for_update(of=('self',))
                     .select_related('cart', 'address')
                     .get(pk=order.pk)
                 )
@@ -426,7 +428,7 @@ class CancelPaymentView(APIView):
         try:
             with transaction.atomic():
                 order = (
-                    Order.objects.select_for_update()
+                    Order.objects.select_for_update(of=('self',))
                     .get(
                         razorpay_order_id=razorpay_order_id,
                         cart__cart_code=cart_code,

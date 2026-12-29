@@ -1225,3 +1225,276 @@ class RazorpayConfigAndErrorHandlingTests(TestCase):
         )
         fake_client.utility.verify_payment_signature.assert_called_once()
         self.assertEqual(order.payment_status, "pending")
+
+
+class PostgresLockingCompatibilityTests(TestCase):
+    """
+    Regression tests for PostgreSQL NotSupportedError:
+    'FOR UPDATE cannot be applied to the nullable side of an outer join'.
+
+    Inspects compiled PostgreSQL SQL directly via Django's postgresql compiler so
+    these checks also run reliably in SQLite CI without requiring a live PG server.
+    """
+
+    def setUp(self):
+        self.client = APIClient()
+        self.user = User.objects.create_user(
+            email="pglock@example.com",
+            username="pglock",
+            password="StrongPassword123!",
+            first_name="PG",
+            last_name="Lock",
+            phone_number="9888800001",
+        )
+        self.category = Category.objects.create(name="PG Cat")
+        self.product = Product.objects.create(
+            name="PG Item",
+            price="1000.00",
+            category=self.category,
+        )
+        self.cart = Cart.objects.create(cart_code="CART-PG-1", user=self.user, paid=False)
+        CartItem.objects.create(cart=self.cart, product=self.product, quantity=1)
+        self.address_payload = {
+            "orderedname": "PG Lock User",
+            "email": "pglock@example.com",
+            "phone": "9888800001",
+            "address_line1": "10 Lock St",
+            "city": "Chennai",
+            "state": "TN",
+            "postal_code": "600001",
+            "country": "India",
+        }
+
+    def test_no_unscoped_select_for_update_with_select_related_in_order_app(self):
+        import ast
+        from pathlib import Path
+
+        app_dir = Path(__file__).resolve().parent
+        for py_path in (app_dir / "views.py", app_dir / "services" / "payments.py"):
+            source = py_path.read_text(encoding="utf-8")
+            tree = ast.parse(source, filename=str(py_path))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                if isinstance(node.func, ast.Attribute) and node.func.attr == "select_for_update":
+                    # Check whether this queryset chain also calls select_related(...).
+                    parent_src = ast.get_source_segment(source, node) or ""
+                    # Walk upward via simple line window around the call for select_related.
+                    lines = source.splitlines()
+                    snippet = "\n".join(lines[max(0, node.lineno - 1) : node.lineno + 3])
+                    if "select_related(" in snippet:
+                        has_of_kw = any(kw.arg == "of" for kw in node.keywords)
+                        self.assertTrue(
+                            has_of_kw,
+                            f"Unsafe select_for_update() with select_related() missing of=('self',) "
+                            f"in {py_path.name}:{node.lineno}: {parent_src}",
+                        )
+
+    def test_compiled_postgresql_sql_scopes_for_update_of_self(self):
+        from django.db.backends.postgresql.base import DatabaseWrapper
+        from django.db.models.sql.compiler import SQLCompiler
+
+        pg_conn = DatabaseWrapper({
+            "ENGINE": "django.db.backends.postgresql",
+            "NAME": "dummy",
+            "USER": "",
+            "PASSWORD": "",
+            "HOST": "",
+            "PORT": "",
+            "OPTIONS": {},
+            "TIME_ZONE": None,
+            "CONN_MAX_AGE": 0,
+            "CONN_HEALTH_CHECKS": False,
+            "AUTOCOMMIT": False,
+            "ATOMIC_REQUESTS": False,
+            "TEST": {},
+        })
+        pg_conn.get_autocommit = lambda: False
+        pg_conn.in_atomic_block = True
+        pg_conn.features.pg_version = 160000
+
+        def compile_pg(qs):
+            sql, _ = SQLCompiler(qs.query.clone(), pg_conn, "default").as_sql()
+            return sql
+
+        order_sql = compile_pg(
+            Order.objects.select_for_update(of=("self",))
+            .select_related("cart", "address")
+            .filter(razorpay_order_id="order_pg_1")
+        )
+        self.assertIn("LEFT OUTER JOIN", order_sql)
+        self.assertTrue(
+            order_sql.endswith('FOR UPDATE OF "order_order"'),
+            f"Unexpected Order lock SQL: {order_sql}",
+        )
+
+        cancel_sql = compile_pg(
+            Order.objects.select_for_update(of=("self",)).filter(
+                razorpay_order_id="order_pg_1", cart__cart_code="CART-PG-1"
+            )
+        )
+        self.assertTrue(cancel_sql.endswith('FOR UPDATE OF "order_order"'))
+
+        refund_sql = compile_pg(
+            Payment.objects.select_for_update(of=("self",))
+            .select_related("order")
+            .filter(razorpay_payment_id="pay_pg_1")
+        )
+        self.assertTrue(refund_sql.endswith('FOR UPDATE OF "order_payment"'))
+
+    @override_settings(
+        RAZORPAY_KEY_ID="rzp_test_PGLOCK1234",
+        RAZORPAY_KEY_SECRET="pg_lock_secret_1234",
+        RAZORPAY_WEBHOOK_SECRET=TEST_WEBHOOK_SECRET,
+    )
+    @patch("order.services.payments.send_mail")
+    @patch("order.views.get_razorpay_client")
+    def test_verify_payment_and_webhook_sequence_with_nullable_address_and_user(
+        self, mock_rzp_factory, mock_send_mail
+    ):
+        # Order intentionally starts with nullable address=None and user=None.
+        order = Order.objects.create(
+            cart=self.cart,
+            user=None,
+            address=None,
+            razorpay_order_id="order_pg_seq_1",
+            currency="INR",
+            total_amount=Decimal("1050.00"),
+        )
+        Payment.objects.create(
+            order=order,
+            razorpay_order_id="order_pg_seq_1",
+            amount=105000,
+            currency="INR",
+            status=Payment.STATUS_CREATED,
+        )
+
+        mock_client = MagicMock()
+        mock_client.utility.verify_payment_signature.return_value = True
+        mock_rzp_factory.return_value = mock_client
+
+        # 1. Checkout verification succeeds even with address=None & user=None.
+        self.client.force_authenticate(user=self.user)
+        cb_res = self.client.post(
+            "/api/verify-payment/",
+            {
+                "cart_code": "CART-PG-1",
+                "razorpay_order_id": "order_pg_seq_1",
+                "razorpay_payment_id": "pay_pg_seq_1",
+                "razorpay_signature": "sig_pg_seq_1",
+                "address": self.address_payload,
+            },
+            format="json",
+        )
+        self.assertEqual(cb_res.status_code, status.HTTP_200_OK)
+        self.assertFalse(cb_res.data["is_payment_confirmed"])
+        order.refresh_from_db()
+        self.assertIsNotNone(order.address)
+        self.assertEqual(order.user_id, self.user.id)
+
+        # 2. payment.authorized -> records AUTHORIZED, does NOT mark order paid.
+        auth_wh = _post_webhook(
+            self.client,
+            _payment_payload(
+                "payment.authorized",
+                rzp_order_id="order_pg_seq_1",
+                rzp_payment_id="pay_pg_seq_1",
+                amount=105000,
+                payment_status="authorized",
+                order_status="attempted",
+            ),
+            event_id="evt_pg_auth_1",
+        )
+        self.assertEqual(auth_wh.status_code, status.HTTP_200_OK)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "pending")
+
+        # 3. payment.captured -> marks paid and sends email once.
+        with self.captureOnCommitCallbacks(execute=True):
+            cap_wh = _post_webhook(
+                self.client,
+                _payment_payload(
+                    "payment.captured",
+                    rzp_order_id="order_pg_seq_1",
+                    rzp_payment_id="pay_pg_seq_1",
+                    amount=105000,
+                    payment_status="captured",
+                    order_status="paid",
+                ),
+                event_id="evt_pg_cap_1",
+            )
+        self.assertEqual(cap_wh.status_code, status.HTTP_200_OK)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "completed")
+        self.assertTrue(order.confirmation_email_sent)
+        mock_send_mail.assert_called_once()
+
+        # 4. order.paid + duplicate event replay -> idempotent, no second email.
+        paid_wh = _post_webhook(
+            self.client,
+            _payment_payload(
+                "order.paid",
+                rzp_order_id="order_pg_seq_1",
+                rzp_payment_id="pay_pg_seq_1",
+                amount=105000,
+                payment_status="captured",
+                order_status="paid",
+            ),
+            event_id="evt_pg_paid_1",
+        )
+        self.assertEqual(paid_wh.status_code, status.HTTP_200_OK)
+        dup_wh = _post_webhook(
+            self.client,
+            _payment_payload(
+                "payment.captured",
+                rzp_order_id="order_pg_seq_1",
+                rzp_payment_id="pay_pg_seq_1",
+                amount=105000,
+            ),
+            event_id="evt_pg_cap_1",
+        )
+        self.assertEqual(dup_wh.status_code, status.HTTP_200_OK)
+        self.assertEqual(dup_wh.data["note"], "duplicate_event")
+        mock_send_mail.assert_called_once()
+
+    @override_settings(RAZORPAY_WEBHOOK_SECRET=TEST_WEBHOOK_SECRET)
+    def test_concurrent_duplicate_webhook_event_id_is_handled_idempotently(self):
+        from django.db import IntegrityError
+        from order.services.payments import process_webhook_event
+
+        order = Order.objects.create(
+            cart=self.cart,
+            user=None,
+            address=None,
+            razorpay_order_id="order_pg_conc_1",
+            currency="INR",
+            total_amount=Decimal("1050.00"),
+        )
+        RazorpayWebhookEvent.objects.create(
+            event_id="evt_pg_conc_1",
+            event_type="payment.captured",
+            razorpay_order_id="order_pg_conc_1",
+            razorpay_payment_id="pay_pg_conc_1",
+            processing_status=RazorpayWebhookEvent.STATUS_PROCESSED,
+        )
+        original_create = RazorpayWebhookEvent.objects.create
+        with patch.object(
+            RazorpayWebhookEvent.objects,
+            "create",
+            side_effect=IntegrityError("duplicate key value violates unique constraint"),
+        ):
+            out_status, out_note = process_webhook_event(
+                event_id="evt_pg_conc_1",
+                event_type="payment.captured",
+                payload=_payment_payload(
+                    "payment.captured",
+                    rzp_order_id="order_pg_conc_1",
+                    rzp_payment_id="pay_pg_conc_1",
+                    amount=105000,
+                ),
+            )
+        self.assertEqual(out_status, RazorpayWebhookEvent.STATUS_PROCESSED)
+        self.assertEqual(out_note, "duplicate_event")
+        self.assertIsNotNone(original_create)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "pending")
