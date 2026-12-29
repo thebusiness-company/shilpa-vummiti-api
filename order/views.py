@@ -43,7 +43,7 @@ from .services.razorpay_config import (
 logger = logging.getLogger(__name__)
 
 TAX_RATE = Decimal("0.05")
-SHIPPING_CHARGE = Decimal("0.00")
+SHIPPING_CHARGE = Decimal("300.00")
 FREE_SHIPPING_THRESHOLD = Decimal("10000.00")
 
 

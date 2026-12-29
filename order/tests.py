@@ -184,19 +184,19 @@ class OrderSecurityAndAdminApiTests(TestCase):
             format="json",
         )
         self.assertEqual(res.status_code, status.HTTP_200_OK)
-        # Subtotal 4000.00 + 5% tax 200.00 + SHIPPING_CHARGE 0.00 = 4200.00 INR (420000 paise);
+        # Subtotal 4000.00 + 5% tax 200.00 + SHIPPING_CHARGE 300.00 = 4500.00 INR (450000 paise);
         # client-submitted amount (100) must be ignored.
-        self.assertEqual(res.data["amount"], 420000)
+        self.assertEqual(res.data["amount"], 450000)
         self.assertEqual(res.data["razorpay_key"], "rzp_test_CIORDERKEY1234")
         mock_client.order.create.assert_called_once_with(
-            {"amount": 420000, "currency": "INR", "payment_capture": 1}
+            {"amount": 450000, "currency": "INR", "payment_capture": 1}
         )
         order = Order.objects.get(razorpay_order_id="order_rzp_test_1")
-        self.assertEqual(order.total_amount, Decimal("4200.00"))
+        self.assertEqual(order.total_amount, Decimal("4500.00"))
         self.assertEqual(order.currency, "INR")
         payment = Payment.objects.get(order=order)
         self.assertEqual(payment.status, Payment.STATUS_CREATED)
-        self.assertEqual(payment.amount, 420000)
+        self.assertEqual(payment.amount, 450000)
 
     def test_order_detail_and_admin_order_rbac(self):
         address = OrderAddress.objects.create(
