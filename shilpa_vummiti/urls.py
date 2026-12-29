@@ -15,6 +15,7 @@ Including another URLconf
     2. Add a URL to urlpatterns:  path('blog/', include('blog.urls'))
 """
 from django.contrib import admin
+from django.http import JsonResponse
 from django.urls import path,include
 from django.conf import settings
 from django.conf.urls.static import static
@@ -26,7 +27,13 @@ from order.views import RazorpayWebhookView
 class GoogleLogin(JWTSocialLoginView):
     adapter_class = GoogleOAuth2Adapter
 
+
+def health_check(_request):
+    return JsonResponse({"status": "ok"}, status=200)
+
 urlpatterns = [
+    path('health', health_check, name='health-check'),
+    path('health/', health_check, name='health-check-slash'),
     path('admin/', admin.site.urls),
     path('api/v1/payments/razorpay/webhook/', RazorpayWebhookView.as_view(), name='razorpay-webhook'),
     path('api/',include('product.urls')),
